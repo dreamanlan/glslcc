@@ -1130,6 +1130,10 @@ spv::BuiltIn TGlslangToSpvTraverser::TranslateBuiltInDecoration(glslang::TBuiltI
         return spv::BuiltIn::CullMaskKHR;
     case glslang::EbvPositionFetch:
         return spv::BuiltIn::HitTriangleVertexPositionsKHR;
+    case glslang::EbvHitInstanceLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        return spv::BuiltIn::HitInstanceLevelAMDX;
     case glslang::EbvInstanceCustomIndex:
         return spv::BuiltIn::InstanceCustomIndexKHR;
     case glslang::EbvHitKind:
@@ -4431,6 +4435,11 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
         case glslang::EOpRayQueryGetIntersectionObjectRayOrigin:
         case glslang::EOpRayQueryGetIntersectionObjectToWorld:
         case glslang::EOpRayQueryGetIntersectionWorldToObject:
+        case glslang::EOpRayQueryGetIntersectionInstanceLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionInstanceIdAtLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX:
+        case glslang::EOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX:
         case glslang::EOpRayQueryGetIntersectionClusterIdNV:
         case glslang::EOpRayQueryGetIntersectionSpherePositionNV:
         case glslang::EOpRayQueryGetIntersectionSphereRadiusNV:
@@ -4683,6 +4692,11 @@ bool TGlslangToSpvTraverser::visitAggregate(glslang::TVisit visit, glslang::TInt
                  glslangOp == glslang::EOpRayQueryGetIntersectionObjectRayOrigin ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionObjectToWorld ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionWorldToObject ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionInstanceLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionInstanceIdAtLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX ||
+                 glslangOp == glslang::EOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionTriangleVertexPositionsEXT ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionClusterIdNV ||
                  glslangOp == glslang::EOpRayQueryGetIntersectionSpherePositionNV ||
@@ -6369,11 +6383,10 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
         builder.addCapability(spv::Capability::TensorAddressingNV);
         builder.addExtension(spv::E_SPV_NV_tensor_addressing);
 
-        std::vector<spv::IdImmediate> operands;
-        for (uint32_t i = 0; i < 2; ++i) {
-            operands.push_back({true, makeArraySizeId(*type.getTypeParameters()->arraySizes, i, true)});
-        }
-        spvType = builder.makeGenericType(spv::Op::OpTypeTensorLayoutNV, operands);
+        const auto& parameters = *type.getTypeParameters()->arraySizes;
+        const spv::Id dim = makeArraySizeId(parameters, 0, true);
+        const spv::Id clampMode = makeArraySizeId(parameters, 1, true);
+        spvType = builder.makeTensorLayoutNVType(dim, clampMode);
         break;
     }
     case glslang::EbtTensorViewNV:
@@ -6381,13 +6394,17 @@ spv::Id TGlslangToSpvTraverser::convertGlslangToSpvType(const glslang::TType& ty
         builder.addCapability(spv::Capability::TensorAddressingNV);
         builder.addExtension(spv::E_SPV_NV_tensor_addressing);
 
-        uint32_t dim = type.getTypeParameters()->arraySizes->getDimSize(0);
-        assert(dim >= 1 && dim <= 5);
-        std::vector<spv::IdImmediate> operands;
-        for (uint32_t i = 0; i < dim + 2; ++i) {
-            operands.push_back({true, makeArraySizeId(*type.getTypeParameters()->arraySizes, i, true, i==1)});
+        const auto& parameters = *type.getTypeParameters()->arraySizes;
+        const uint32_t rank = parameters.getDimSize(0);
+        assert(rank >= 1 && rank <= 5);
+        const spv::Id dim = makeArraySizeId(parameters, 0, true);
+        const spv::Id hasDimensions = makeArraySizeId(parameters, 1, true, true);
+        std::vector<spv::Id> permutation;
+        permutation.reserve(rank);
+        for (uint32_t i = 0; i < rank; ++i) {
+            permutation.push_back(makeArraySizeId(parameters, i + 2, true));
         }
-        spvType = builder.makeGenericType(spv::Op::OpTypeTensorViewNV, operands);
+        spvType = builder.makeTensorViewNVType(dim, hasDimensions, permutation);
         break;
     }
     default:
@@ -9661,6 +9678,26 @@ spv::Id TGlslangToSpvTraverser::createUnaryOperation(glslang::TOperator op, OpDe
     case glslang::EOpRayQueryGetIntersectionCandidateAABBOpaque:
         unaryOp = spv::Op::OpRayQueryGetIntersectionCandidateAABBOpaqueKHR;
         break;
+    case glslang::EOpGetInstanceCustomIndexAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetInstanceCustomIndexAtLevelAMDX;
+        break;
+    case glslang::EOpGetInstanceIdAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetInstanceIdAtLevelAMDX;
+        break;
+    case glslang::EOpGetObjectToWorldAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetObjectToWorldAtLevelAMDX;
+        break;
+    case glslang::EOpGetWorldToObjectAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayTracingMultiLevelAccelerationStructureAMDX);
+        unaryOp = spv::Op::OpGetWorldToObjectAtLevelAMDX;
+        break;
     case glslang::EOpInterpolateAtCentroid:
         if (typeProxy == glslang::EbtFloat16)
             builder.addExtension(spv::E_SPV_AMD_gpu_shader_half_float);
@@ -11655,6 +11692,31 @@ spv::Id TGlslangToSpvTraverser::createMiscOperation(glslang::TOperator op, spv::
     case glslang::EOpRayQueryGetIntersectionWorldToObject:
         typeId = builder.makeMatrixType(builder.makeFloatType(32), 4, 3);
         opCode = spv::Op::OpRayQueryGetIntersectionWorldToObjectKHR;
+        break;
+    case glslang::EOpRayQueryGetIntersectionInstanceLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionInstanceLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionInstanceCustomIndexAtLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionInstanceIdAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionInstanceIdAtLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionObjectToWorldAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionObjectToWorldAtLevelAMDX;
+        break;
+    case glslang::EOpRayQueryGetIntersectionWorldToObjectAtLevelAMDX:
+        builder.addExtension("SPV_AMDX_multi_level_acceleration_structure");
+        builder.addCapability(spv::Capability::RayQueryMultiLevelAccelerationStructureAMDX);
+        opCode = spv::Op::OpRayQueryGetIntersectionWorldToObjectAtLevelAMDX;
         break;
     case glslang::EOpRayQueryGetIntersectionSpherePositionNV:
         typeId = builder.makeVectorType(builder.makeFloatType(32), 3);

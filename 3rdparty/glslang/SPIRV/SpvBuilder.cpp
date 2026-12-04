@@ -729,7 +729,32 @@ Id Builder::makeTensorTypeARM(Id elementType, Id rank)
     return resultID;
 }
 
-Id Builder::makeGenericType(spv::Op opcode, std::vector<spv::IdImmediate>& operands)
+Id Builder::makeTensorLayoutNVType(Id dim, Id clampMode)
+{
+    const Id type = makeGenericType(Op::OpTypeTensorLayoutNV, {{true, dim}, {true, clampMode}});
+    if (emitNonSemanticShaderDebugInfo && getDebugType(type) == NoType) {
+        debugTypeIdLookup[type] = makeOpaqueDebugType("tensorLayoutNV");
+    }
+    return type;
+}
+
+Id Builder::makeTensorViewNVType(Id dim, Id hasDimensions, const std::vector<Id>& permutation)
+{
+    std::vector<IdImmediate> operands;
+    operands.reserve(2 + permutation.size());
+    operands.emplace_back(true, dim);
+    operands.emplace_back(true, hasDimensions);
+    for (Id index : permutation) {
+        operands.emplace_back(true, index);
+    }
+    const Id type = makeGenericType(Op::OpTypeTensorViewNV, operands);
+    if (emitNonSemanticShaderDebugInfo && getDebugType(type) == NoType) {
+        debugTypeIdLookup[type] = makeOpaqueDebugType("tensorViewNV");
+    }
+    return type;
+}
+
+Id Builder::makeGenericType(spv::Op opcode, const std::vector<spv::IdImmediate>& operands)
 {
     // try to find it
     Instruction* type;
@@ -1833,10 +1858,17 @@ Id Builder::getContainedTypeId(Id typeId, int member) const
 Id Builder::getResultingAccessChainType() const
 {
     assert(accessChain.base != NoResult);
-    Id typeId = getTypeId(accessChain.base);
+    Id typeId;
 
-    assert(isPointerType(typeId));
-    typeId = getContainedTypeId(typeId);
+    // A descriptor heap base is an untyped pointer; the index chain walks the
+    // descriptor type, as in createDescHeapAccessChain().
+    if (accessChain.descHeapInfo.descTy != NoResult)
+        typeId = accessChain.descHeapInfo.descTy;
+    else {
+        typeId = getTypeId(accessChain.base);
+        assert(isPointerType(typeId));
+        typeId = getContainedTypeId(typeId);
+    }
 
     for (int i = 0; i < (int)accessChain.indexChain.size(); ++i) {
         if (isStructType(typeId)) {
