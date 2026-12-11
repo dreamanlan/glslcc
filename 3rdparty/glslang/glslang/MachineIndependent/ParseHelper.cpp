@@ -933,6 +933,14 @@ void TParseContext::checkIoArrayConsistency(const TSourceLoc& loc, int requiredS
     }
 }
 
+bool TParseContext::arithmeticAllowed(const TType& type)
+{
+    return (!type.contains16BitFloat() || float16Arithmetic()) &&
+           (!type.contains16BitInt() || int16Arithmetic()) &&
+           (!type.contains8BitInt() || int8Arithmetic()) &&
+           !type.containsBFloat16() && !type.contains8BitFloat() && !type.containsOcpMicroscalingFloat();
+}
+
 // Handle seeing a binary node with a math operation.
 // Returns nullptr if not semantically allowed.
 TIntermTyped* TParseContext::handleBinaryMath(const TSourceLoc& loc, const char* str, TOperator op, TIntermTyped* left, TIntermTyped* right)
@@ -955,17 +963,8 @@ TIntermTyped* TParseContext::handleBinaryMath(const TSourceLoc& loc, const char*
         break;
     }
 
-    if (((left->getType().contains16BitFloat() || right->getType().contains16BitFloat()) && !float16Arithmetic()) ||
-        ((left->getType().contains16BitInt() || right->getType().contains16BitInt()) && !int16Arithmetic()) ||
-        ((left->getType().contains8BitInt() || right->getType().contains8BitInt()) && !int8Arithmetic()) ||
-        (left->getType().containsBFloat16() || right->getType().containsBFloat16()) ||
-        (left->getType().contains8BitFloat() || right->getType().contains8BitFloat()) ||
-        (left->getType().containsOcpMicroscalingFloat() || right->getType().containsOcpMicroscalingFloat())) {
-        allowed = false;
-    }
-
     TIntermTyped* result = nullptr;
-    if (allowed) {
+    if (allowed && arithmeticAllowed(left->getType()) && arithmeticAllowed(right->getType())) {
         if ((left->isReference() || right->isReference()))
             requireExtensions(loc, 1, &E_GL_EXT_buffer_reference2, "buffer reference math");
         result = intermediate.addBinaryMath(op, left, right, loc);
@@ -984,19 +983,15 @@ TIntermTyped* TParseContext::handleUnaryMath(const TSourceLoc& loc, const char* 
 {
     rValueErrorCheck(loc, str, childNode);
 
-    bool allowed = true;
-    if ((childNode->getType().contains16BitFloat() && !float16Arithmetic()) ||
-        (childNode->getType().contains16BitInt() && !int16Arithmetic()) ||
-        (childNode->getType().contains8BitInt() && !int8Arithmetic()) ||
-        (childNode->getType().containsBFloat16()) ||
-        (childNode->getType().contains8BitFloat()) ||
-        (childNode->getType().containsOcpMicroscalingFloat())) {
-        allowed = false;
-    }
-
     TIntermTyped* result = nullptr;
-    if (allowed)
+    if (arithmeticAllowed(childNode->getType())) {
+        if (op == EOpNull) { // Unary plus
+            if (childNode->getAsConstantUnion())
+                childNode->getAsConstantUnion()->setExpression();
+            return childNode;
+        }
         result = intermediate.addUnaryMath(op, childNode, loc);
+    }
 
     if (result)
         return result;
@@ -1188,6 +1183,10 @@ TIntermTyped* TParseContext::handleTypeCast(const TSourceLoc& loc, TType *castTy
             warn(loc, "typecast is unary operator and takes only a single expression","","");
         }
         result = addConstructor(loc, base, *castType);
+        if (result == nullptr) {
+            error(loc, "cannot construct with this argument", "typecast", "");
+            return base;
+        }
     }
     else
         error(loc, "type cast has to be either scalar, vector, matrix or buffer reference", "", "");
@@ -2890,6 +2889,9 @@ TIntermTyped* TParseContext::addOutputArgumentConversions(const TFunction& funct
 
 TIntermTyped* TParseContext::addAssign(const TSourceLoc& loc, TOperator op, TIntermTyped* left, TIntermTyped* right)
 {
+    if (op != EOpAssign && (!arithmeticAllowed(left->getType()) || !arithmeticAllowed(right->getType())))
+        return nullptr;
+
     if ((op == EOpAddAssign || op == EOpSubAssign) && left->isReference())
         requireExtensions(loc, 1, &E_GL_EXT_buffer_reference2, "+= and -= on a buffer reference");
 
@@ -5102,13 +5104,11 @@ bool TParseContext::constructorError(const TSourceLoc& loc, TIntermNode* node, T
     case EOpConstructFloatMXINT8Vec2:
     case EOpConstructFloatMXINT8Vec3:
     case EOpConstructFloatMXINT8Vec4:
-        if (!constType || specConstType) {
-            for (int i = 0; i < function.getParamCount(); ++i) {
-                TIntermNode* arg = function.getParamCount() == 1 ? node : node->getAsAggregate()->getSequence()[i];
-                if (arg->getAsTyped()->getBasicType() != type.getBasicType()) {
-                    error(loc, "constructor argument must be a non-spec constant", constructorString.c_str(), "");
-                    return true;
-                }
+        for (int i = 0; i < function.getParamCount(); ++i) {
+            const TType& arg = *function[i].type;
+            if (arg.getBasicType() != type.getBasicType() && !arg.getQualifier().isFrontEndConstant()) {
+                error(loc, "constructor argument must be a non-spec constant", constructorString.c_str(), "");
+                return true;
             }
         }
         break;
@@ -7072,6 +7072,18 @@ void TParseContext::referenceCheck(const TSourceLoc& loc, const TType& type, con
 {
     if (containsFieldWithBasicType(type, EbtReference))
         error(loc, "can't use with reference types", op, "");
+}
+
+void TParseContext::smallFloatStageIoCheck(const TSourceLoc& loc, const TType& type)
+{
+    if (type.getQualifier().storage != EvqVaryingIn && type.getQualifier().storage != EvqVaryingOut)
+        return;
+    if (type.containsBFloat16())
+        error(loc, "qualifier", "bfloat16 types not allowed as input/output", "");
+    if (type.contains8BitFloat())
+        error(loc, "qualifier", "fp8 types not allowed as input/output", "");
+    if (type.containsOcpMicroscalingFloat())
+        error(loc, "qualifier", "microscaling types not allowed as input/output", "");
 }
 
 void TParseContext::storage16BitAssignmentCheck(const TSourceLoc& loc, const TType& type, const char* op)
@@ -10100,10 +10112,11 @@ TIntermNode* TParseContext::declareVariable(const TSourceLoc& loc, TString& iden
             error(loc, "expected four type parameters", identifier.c_str(), "");
         } else {
             if (isTypeFloat(publicType.basicType) &&
+                publicType.typeParameters->arraySizes->getDimSize(0) != 8 &&
                 publicType.typeParameters->arraySizes->getDimSize(0) != 16 &&
                 publicType.typeParameters->arraySizes->getDimSize(0) != 32 &&
                 publicType.typeParameters->arraySizes->getDimSize(0) != 64) {
-                error(loc, "expected 16, 32, or 64 bits for first type parameter", identifier.c_str(), "");
+                error(loc, "expected 8, 16, 32, or 64 bits for first type parameter", identifier.c_str(), "");
             }
             if (isTypeInt(publicType.basicType) &&
                 publicType.typeParameters->arraySizes->getDimSize(0) != 8 &&
@@ -10207,17 +10220,7 @@ TIntermNode* TParseContext::declareVariable(const TSourceLoc& loc, TString& iden
         if (type.contains8BitInt())
             requireInt8Arithmetic(loc, "qualifier", "(u)int8 types can only be in uniform block or buffer storage");
     }
-    if (type.getBasicType() == EbtBFloat16 &&
-        (type.getQualifier().storage == EvqVaryingIn || type.getQualifier().storage == EvqVaryingOut))
-        error(loc, "qualifier", "bfloat16 types not allowed as input/output", "");
-
-    if ((type.getBasicType() == EbtFloatE5M2 || type.getBasicType() == EbtFloatE4M3) &&
-        (type.getQualifier().storage == EvqVaryingIn || type.getQualifier().storage == EvqVaryingOut))
-        error(loc, "qualifier", "fp8 types not allowed as input/output", "");
-
-    if (type.containsOcpMicroscalingFloat() &&
-        (type.getQualifier().storage == EvqVaryingIn || type.getQualifier().storage == EvqVaryingOut))
-        error(loc, "qualifier", "microscaling types not allowed as input/output", "");
+    smallFloatStageIoCheck(loc, type);
 
     if (type.containsOcpMicroscalingNonByteFloat() &&
         (type.getQualifier().storage == EvqUniform || type.getQualifier().storage == EvqBuffer || type.getQualifier().storage == EvqShared))
@@ -11146,7 +11149,8 @@ TIntermTyped* TParseContext::constructBuiltIn(const TType& type, TOperator op, T
             }
         }
         if (type.getBasicType() != node->getType().getBasicType()) {
-            intermediate.buildConvertOp(type.getBasicType(), node->getType().getBasicType(), op);
+            if (!intermediate.buildConvertOp(type.getBasicType(), node->getBasicType(), op))
+                return nullptr;
             node = intermediate.addUnaryNode(op, node, node->getLoc(), type);
             return node;
         }
@@ -11175,7 +11179,9 @@ TIntermTyped* TParseContext::constructBuiltIn(const TType& type, TOperator op, T
             node = intermediate.setAggregateOperator(node, op, type, node->getLoc());
         } else {
             TOperator op = EOpConvNumeric;
-
+            if (type.getBasicType() != node->getBasicType() &&
+                !intermediate.buildConvertOp(type.getBasicType(), node->getBasicType(), op))
+                return nullptr;
             node = intermediate.addUnaryNode(op, node, node->getLoc(), type);
             // If it's a (non-specialization) constant, it must be folded.
             if (node->getAsUnaryNode()->getOperand()->getAsConstantUnion())
@@ -11438,6 +11444,7 @@ TIntermNode* TParseContext::declareBlock(const TSourceLoc& loc, TTypeList& typeL
         if (!heapBufferTypeMember)
             memberQualifier.storage = currentBlockQualifier.storage;
         globalQualifierFixCheck(memberLoc, memberQualifier);
+        smallFloatStageIoCheck(memberLoc, memberType);
         inheritMemoryQualifiers(currentBlockQualifier, memberQualifier);
         if (currentBlockQualifier.perPrimitiveNV)
             memberQualifier.perPrimitiveNV = currentBlockQualifier.perPrimitiveNV;
