@@ -6855,7 +6855,9 @@ void TParseContext::redeclareBuiltinBlock(const TSourceLoc& loc, TTypeList& newT
                 error(memberLoc, "missing perviewNV qualifier to redeclared block member", member->type->getFieldName().c_str(), "");
             else if (! oldType.getQualifier().isPerView() && newType.getQualifier().isPerView())
                 error(memberLoc, "cannot add perviewNV qualifier to redeclared block member", member->type->getFieldName().c_str(), "");
-            else if (newType.getQualifier().isPerView()) {
+            // The view dimension checks below read both members' array sizes, so they need
+            // both to be arrays; a mismatch there is already reported above.
+            else if (newType.getQualifier().isPerView() && oldType.isArray() && newType.isArray()) {
                 if (oldType.getArraySizes()->getNumDims() != newType.getArraySizes()->getNumDims())
                     error(memberLoc, "cannot change arrayness of redeclared block member", member->type->getFieldName().c_str(), "");
                 else if (! newType.isUnsizedArray() && newType.getOuterArraySize() != resources.maxMeshViewCountNV)
@@ -11659,7 +11661,6 @@ TIntermNode* TParseContext::declareBlock(const TSourceLoc& loc, TTypeList& typeL
             if (member.type->getQualifier().bufferReferenceNeedsVulkanMemoryModel())
                 intermediate.setUseVulkanMemoryModel();
 
-
         // Create the block reference type. If it was forward-declared, detect that
         // as a referent struct type with no members. Replace the referent type with
         // blockType.
@@ -11679,6 +11680,22 @@ TIntermNode* TParseContext::declareBlock(const TSourceLoc& loc, TTypeList& typeL
                 error(loc, "block name cannot be redefined", blockName->c_str(), "");
             }
         }
+
+        if (currentBlockQualifier.hasBufferReferenceAlign()) {
+            const int align = blockNameType.getBufferReferenceAlignment();
+            int largestScalar = 0;
+            const auto visit = [&](const TType* type) {
+                int size;
+                if (!type->isStruct())
+                    largestScalar = std::max(largestScalar, TIntermediate::getBaseAlignmentScalar(*type, size));
+            };
+            blockType.traverse(visit);
+
+            if (align < largestScalar)
+                error(loc, "must be at least the size of the largest scalar or component type in the block",
+                      "buffer_reference_align", "(requested %d, needs %d)", align, largestScalar);
+        }
+
         if (!instanceName) {
             return nullptr;
         }
